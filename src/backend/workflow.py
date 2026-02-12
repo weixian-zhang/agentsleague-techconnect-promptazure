@@ -2,37 +2,30 @@
 Workflow module using LangGraph to orchestrate 4 agents for Azure task processing.
 """
 
-from typing import TypedDict
+from typing import List, TypedDict
 import os
 from langchain_openai import AzureChatOpenAI
 from langgraph.graph import StateGraph, START, END
+from openai import azure_ad_token_provider
+from util import Util
 from prompt.prompt import PromptLoader
+from state import AgentState
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
 from dotenv import load_dotenv
+from state import Plan, Task, AzCliToolCodeResult
+from az_cli import AzCliTool
+
 
 load_dotenv()  # Load environment variables from .env file
-
-# Define the state structure for the workflow
-class WorkflowState(TypedDict):
-    """State object passed through the workflow."""
-
-    user_input: str
-    optimized_prompt: str
-    plan: str
-    missing_values: str
-    execution_result: str
 
 
 # Initialize PromptLoader and LLM
 prompt_loader = PromptLoader()
-llm = AzureChatOpenAI(
-                    deployment_name=os.getenv("AZURE_OPENAI_DEPLOYMENT_NAME"),
-                    model=os.getenv("AZURE_OPENAI_MODEL_NAME"),
-                    api_version=os.getenv("AZURE_OPENAI_API_VERSION"),
-                    temperature=0.0
-                )
 
 
-def prompt_optimizer_agent(state: WorkflowState) -> WorkflowState:
+
+def prompt_optimizer_agent(state: AgentState) -> AgentState:
     """
     Optimize the user's input prompt.
 
@@ -40,75 +33,89 @@ def prompt_optimizer_agent(state: WorkflowState) -> WorkflowState:
     """
     system_prompt = prompt_loader.load_prompt("optimize_user_prompt")
 
-    response = llm.invoke(
-        [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": state["user_input"]},
-        ]
+    messages = ChatPromptTemplate.from_messages(
+            [
+                SystemMessage(content=system_prompt),
+                HumanMessage(content=state.user_prompt)
+            ]
     )
 
-    state["optimized_prompt"] = response.content
-    return state
+    llm = Util.create_llm()
+
+    chain = messages | llm
+
+    llm_result: AIMessage = chain.invoke({})
+
+    result = llm_result.content
+
+    return {
+        'optimized_prompt': result
+    }
 
 
-def planner_agent(state: WorkflowState) -> WorkflowState:
+def planner_agent(state: AgentState) -> AgentState:
     """
     Create an execution plan from the optimized prompt.
 
     Loads the task_planner system prompt and creates a structured plan.
     """
     system_prompt = prompt_loader.load_prompt("task_planner")
+    optimized_user_prompt = state.optimized_prompt
 
-    response = llm.invoke(
-        [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": state["optimized_prompt"]},
-        ]
-    )
+    messages = ChatPromptTemplate.from_messages(
+            [
+                SystemMessage(content=system_prompt),
+                HumanMessage(content=optimized_user_prompt)
+            ]   
+        )
+    
+    llm = Util.create_llm()
+    
+    llm = llm.with_structured_output(Plan)
+    
 
-    state["plan"] = response.content
-    return state
+    chain = messages | llm
 
+    llm_result = chain.invoke({})
 
-def fill_missing_value_agent(state: WorkflowState) -> WorkflowState:
-    """
-    Identify and fill missing values in the plan.
+    tasks: List[Task] = llm_result.tasks if llm_result.tasks else Plan(tasks=[])
+    
+    plan = Plan(tasks=tasks)
 
-    Loads the fill_missing_values system prompt to validate and complete the plan.
-    """
-    system_prompt = prompt_loader.load_prompt("fill_missing_values")
+    plan_json = plan.model_dump_json(indent=2)
 
-    response = llm.invoke(
-        [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": state["plan"]},
-        ]
-    )
-
-    state["missing_values"] = response.content
-    return state
+    return {
+        'plan': plan,
+        'current_run_result': plan_json
+    }
 
 
-def task_runner_agent(state: WorkflowState) -> WorkflowState:
+
+def task_runner_agent(state: AgentState) -> AgentState:
     """
     Execute the tasks based on the validated plan.
 
     Loads the fill_missing_values system prompt to guide task execution.
     """
-    system_prompt = prompt_loader.load_prompt("fill_missing_values")
+    for task in state.plan.tasks:
+            if task.task_type == "az_cli":
+                
+                azcli = AzCliTool()
 
-    response = llm.invoke(
-        [
-            {"role": "system", "content": system_prompt},
-            {
-                "role": "user",
-                "content": f"Execute the following validated plan:\n{state['missing_values']}",
-            },
-        ]
-    )
+                result: AzCliToolCodeResult = azcli.run(task.prompt)
+                
+                if result.is_successful:
+                    state.current_run_result = result.stdout
+                else:
+                    state.current_run_result = result.error
 
-    state["execution_result"] = response.content
-    return state
+            else:
+                state.current_run_result = f"Unsupported task type: {task.task_type}"
+
+
+def run_error_fix_loop_agent(state: AgentState):
+    pass
+
 
 
 def create_workflow():
@@ -119,45 +126,56 @@ def create_workflow():
         The compiled workflow graph.
     """
     # Create the state graph
-    workflow = StateGraph(WorkflowState)
+    workflow = StateGraph(AgentState)
 
     # Add nodes for each agent
     workflow.add_node("prompt_optimizer", prompt_optimizer_agent)
     workflow.add_node("planner", planner_agent)
-    workflow.add_node("fill_missing_value", fill_missing_value_agent)
+    # workflow.add_node("fill_missing_value", fill_missing_value_agent)
     workflow.add_node("task_runner", task_runner_agent)
+    workflow.add_node("error_fix_loop", run_error_fix_loop_agent)
 
     # Define the flow: START → optimizer → planner → fill_missing → runner → END
     workflow.add_edge(START, "prompt_optimizer")
     workflow.add_edge("prompt_optimizer", "planner")
-    workflow.add_edge("planner", "fill_missing_value")
-    workflow.add_edge("fill_missing_value", "task_runner")
-    workflow.add_edge("task_runner", END)
+    # workflow.add_edge("planner", "fill_missing_value")
+    # workflow.add_edge("fill_missing_value", "task_runner")
+    workflow.add_edge("planner", "task_runner")
+    workflow.add_edge("task_runner", "error_fix_loop")
+    workflow.add_edge("error_fix_loop", END)
 
     # Compile the workflow
     return workflow.compile()
 
 
-# Initialize the workflow
-workflow_graph = create_workflow()
+
+if __name__ == "__main__":
+    workflow = create_workflow()
+    initial_state = AgentState(user_prompt="Create a new Azure VM with Ubuntu 20.04 in the East US region.")
+
+    for event in  workflow.stream(initial_state):
+        print(event)
+
+    pass
 
 
-def run_workflow(user_input: str) -> WorkflowState:
-    """
-    Run the workflow with the given user input.
 
-    Args:
-        user_input: The user's task description.
 
-    Returns:
-        The final workflow state with all results.
-    """
-    initial_state = WorkflowState(
-        user_input=user_input,
-        optimized_prompt="",
-        plan="",
-        missing_values="",
-        execution_result="",
-    )
+# def fill_missing_value_agent(state: AgentState) -> AgentState:
+#     """
+#     Identify and fill missing values in the plan.
 
-    return workflow_graph.invoke(initial_state)
+#     Loads the fill_missing_values system prompt to validate and complete the plan.
+#     """
+#     system_prompt = prompt_loader.load_prompt("fill_missing_values")
+
+#     messages = ChatPromptTemplate.from_messages(
+#             [
+#                 SystemMessage(content=system_prompt),
+#                 HumanMessage(content=state.optimized_prompt)
+#             ]
+#     )
+
+#     chain = messages | llm
+
+#     return state

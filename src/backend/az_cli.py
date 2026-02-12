@@ -8,11 +8,11 @@ import json
 import os
 from state import AzCliToolCodeResult
 import subprocess
-from typing import AsyncGenerator, List
+from typing import AsyncGenerator, Tuple
 
 class AzCliTool:
 
-    async def execute(self, prompt: str) -> AzCliToolCodeResult:
+    async def run(self, prompt: str) -> AzCliToolCodeResult:
         """Asynchronously generate Azure CLI command from the given prompt."""
 
         az_cli_mcp_tool_name = "extension_cli_generate"
@@ -74,7 +74,7 @@ class AzCliTool:
 
 
 
-    def execute_cmd(self, command: str) -> List[bool, str, str]:
+    def execute_cmd(self, command: str) -> Tuple[bool, str, str]:
         """Execute the given Azure CLI command and return the result."""
 
         try:
